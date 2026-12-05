@@ -18,6 +18,10 @@ enum FeedLoader {
     /// 第一批。force：让核心丢掉上次存下的推荐、从头取一份新的（每次启动 App 时用）；
     /// 刷新失败（如离线）时退回核心存着的那份。
     static func dramas(source: String, target: Int, force: Bool = false) async throws -> FeedBatch {
+        try await FeedLoadCoordinator.shared.load(source: source, target: target, force: force)
+    }
+
+    fileprivate static func fetchDramas(source: String, target: Int, force: Bool) async throws -> FeedBatch {
         guard source == hongguoSource else {
             let page = try await CoreClient.shared.catalog(source: source)
             return FeedBatch(dramas: unique(page.items), hasMore: page.hasMore)
@@ -63,5 +67,27 @@ enum FeedLoader {
     private static func unique(_ items: [Drama]) -> [Drama] {
         var seen = Set<String>()
         return items.filter { !$0.id.isEmpty && seen.insert($0.id).inserted }
+    }
+}
+
+/// 相同参数的推荐请求共享结果；强制刷新保持独立，避免改变普通读取的语义。
+private actor FeedLoadCoordinator {
+    static let shared = FeedLoadCoordinator()
+    private struct Key: Hashable {
+        let source: String
+        let target: Int
+        let force: Bool
+    }
+    private var tasks: [Key: Task<FeedBatch, Error>] = [:]
+
+    func load(source: String, target: Int, force: Bool) async throws -> FeedBatch {
+        let key = Key(source: source, target: target, force: force)
+        if let task = tasks[key] { return try await task.value }
+        let task = Task.detached {
+            try await FeedLoader.fetchDramas(source: source, target: target, force: force)
+        }
+        tasks[key] = task
+        defer { tasks[key] = nil }
+        return try await task.value
     }
 }

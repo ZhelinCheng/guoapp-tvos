@@ -17,7 +17,7 @@ final class SearchModel: ObservableObject {
     @Published private(set) var popularLoading = false
     @Published private(set) var popularError: String?
     /// 在哪个站源里搜（跟随剧场里选的站源）。
-    var source = "hongguo"
+    private(set) var source = "hongguo"
 
     private var task: Task<Void, Never>?
     private var popularTask: Task<Void, Never>?
@@ -55,6 +55,7 @@ final class SearchModel: ObservableObject {
                 // 没凑够 14 部（或一部都没有）：下次进页面再试（一部都没有时页面上有提示和重试）。
                 if !SearchCopy.cachedIsEnough(popular.count) { popularSource = nil }
             } catch is CancellationError {
+                guard !Task.isCancelled, source == self.source else { return }
                 popularSource = nil
             } catch {
                 guard !Task.isCancelled else { return }
@@ -65,10 +66,29 @@ final class SearchModel: ObservableObject {
         }
     }
 
+    func updateSource(_ newSource: String) {
+        guard source != newSource else { return }
+        source = newSource
+        task?.cancel()
+        popularTask?.cancel()
+        popularSource = nil
+        popular = []
+        results = []
+        searchedQuery = nil
+        suggestions = []
+        error = nil
+        loading = false
+        loadPopular()
+        if let key = LiveSearch.query(from: query) {
+            task = Task { await search(key) }
+        }
+    }
+
     /// 搜索框里的文字变了。
     func update(text: String) {
         guard text != query else { return }
         query = text
+        error = nil
         task?.cancel()
         task = Task { await liveSearch(text) }
     }
@@ -107,10 +127,11 @@ final class SearchModel: ObservableObject {
     private func search(_ key: String) async {
         loading = true
         error = nil
+        let requestSource = source
         do {
-            let result = try await CoreClient.shared.catalog(source: source, query: key, session: "search")
+            let result = try await CoreClient.shared.catalog(source: requestSource, query: key, session: "search")
             // 输入已经变了：这次的结果作废（新的一次会自己更新状态）。
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, source == requestSource, LiveSearch.query(from: query) == key else { return }
             results = result.items
             searchedQuery = key
             // 归组出的系列存进 SeriesLookup，进详情页时「本系列」直接命中、不再搜索。
@@ -125,6 +146,7 @@ final class SearchModel: ObservableObject {
             self.error = UserFacingError.message(for: error)
             searchedQuery = key
         }
+        guard !Task.isCancelled, source == requestSource, LiveSearch.query(from: query) == key else { return }
         loading = false
     }
 }

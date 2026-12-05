@@ -88,7 +88,10 @@ struct TVPosterImage: View {
         .clipped()
         .animation(.easeIn(duration: 0.25), value: image != nil)
         .task(id: "\(drama.id)\0\(drama.cover)\0\(pixelSize)") {
-            image = await PosterCache.shared.image(for: drama, maxPixelSize: pixelSize)
+            image = nil
+            let loaded = await PosterCache.shared.image(for: drama, maxPixelSize: pixelSize)
+            guard !Task.isCancelled else { return }
+            image = loaded
         }
     }
 
@@ -306,7 +309,7 @@ struct TVPosterGrid: View {
                     isLoading: drama.id == loadingID
                 )
                 .onAppear {
-                    if drama.id == items.last?.id {
+                    if index == max(0, items.count - TVTheme.posterColumns().count * 2) {
                         onReachEnd?()
                     }
                 }

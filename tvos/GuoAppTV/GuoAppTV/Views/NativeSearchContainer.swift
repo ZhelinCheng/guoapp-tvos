@@ -21,6 +21,8 @@ struct NativeSearchContainer<Results: View>: UIViewControllerRepresentable {
         let resultsController = UIHostingController(rootView: results())
         resultsController.view.backgroundColor = .clear
         let searchController = UISearchController(searchResultsController: resultsController)
+        // 页面背景固定为深色，原生搜索框和键盘也需要使用匹配的系统外观。
+        searchController.overrideUserInterfaceStyle = .dark
         searchController.searchResultsUpdater = context.coordinator
         searchController.obscuresBackgroundDuringPresentation = false
         searchController.searchBar.placeholder = prompt
@@ -30,6 +32,7 @@ struct NativeSearchContainer<Results: View>: UIViewControllerRepresentable {
         context.coordinator.searchController = searchController
         context.coordinator.resultsController = resultsController
         let container = UISearchContainerViewController(searchController: searchController)
+        container.overrideUserInterfaceStyle = .dark
         container.view.backgroundColor = UIColor(TVTheme.background)
         return container
     }

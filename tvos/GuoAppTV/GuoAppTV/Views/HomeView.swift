@@ -15,8 +15,9 @@ struct HomeView: View {
     @State private var hasMore = false
     @State private var warning = ""
     @State private var loading = false
-    /// 正在加载第一页的次数（换分类 / 榜单 / 站源）：大于 0 时网格变暗、分类行下转圈，不清空网格。
-    @State private var firstPageLoads = 0
+    /// 当前筛选条件正在加载第一页时，网格变暗、分类行下转圈。
+    @State private var firstPageLoading = false
+    @State private var loadMoreFailed = false
     /// 正在显示上次存下的内容（榜单快照或核心缓存的片库），新的在后台加载：不变暗、不转圈。
     @State private var showingSaved = false
     /// 加载领号（LoadGeneration）：只有最新一次加载的结果能改界面。
@@ -89,6 +90,14 @@ struct HomeView: View {
                             .offset(y: 56)
                     }
                 }
+            if let error, !items.isEmpty {
+                HStack {
+                    Text(loadMoreFailed ? "加载更多失败：\(error)" : "加载失败，当前显示已有内容：\(error)")
+                    Button("重试") { Task { if loadMoreFailed { await loadMore() } else { await reload(firstPage: true) } } }
+                }
+                .font(.system(size: TVTheme.TextSize.caption2))
+                .foregroundColor(TVTheme.textSecondary)
+            }
             if !warning.isEmpty {
                 Text(warning)
                     .font(.system(size: TVTheme.TextSize.caption2))
@@ -130,7 +139,7 @@ struct HomeView: View {
                 TVPosterGrid(
                     items: Array(items.dropFirst()),
                     showRank: isRankingMode,
-                    onReachEnd: { Task { await loadMore() } },
+                    onReachEnd: { if error == nil { Task { await loadMore() } } },
                     onPlay: { launcher.play($0, store: store) },
                     loadingID: launcher.loadingDramaID,
                     firstRank: 2
@@ -149,20 +158,14 @@ struct HomeView: View {
     private static let bannerInset: CGFloat = 80
 
     /// 换分类后第一页还没回来、且网格里还有旧内容：变暗 + 转圈（首屏仍用整块加载视图）。
-    private var isSwitching: Bool { firstPageLoads > 0 && !items.isEmpty && !showingSaved }
+    private var isSwitching: Bool { firstPageLoading && !items.isEmpty && !showingSaved }
 
     /// 首屏还空着时先放上次存下的内容：榜单用本地快照，分类用核心缓存的片库（都不联网）。
-    private func showSavedContent() async {
-        if isRankingMode {
-            guard let saved = RankingSnapshotStore.shared.snapshot(board: selectedBoard) else { return }
-            items = saved
-        } else {
-            guard let page = try? await CoreClient.shared.cached(source: appState.selectedSource, category: selectedCategory),
-                  !page.items.isEmpty
-            else { return }
-            items = page.items
+    private func savedContent(source: String, category: String, board: String) async -> [Drama] {
+        if category == Self.rankingCategoryId {
+            return RankingSnapshotStore.shared.snapshot(board: board) ?? []
         }
-        showingSaved = true
+        return (try? await CoreClient.shared.cached(source: source, category: category).items) ?? []
     }
 
     private var sourceRow: some View {
@@ -191,7 +194,7 @@ struct HomeView: View {
                     ForEach(rankingBoards) { board in
                         TVChip(
                             title: board.name,
-                            isSelected: board.id == selectedBoard
+                            isSelected: isRankingMode && board.id == selectedBoard
                         ) {
                             // 点榜单直接进榜单模式（若当前在分类模式）。
                             selectedCategory = Self.rankingCategoryId
@@ -213,103 +216,101 @@ struct HomeView: View {
     // MARK: - 数据加载（业务逻辑与原版一致）
 
     private func reload(firstPage: Bool) async {
-        if firstPage {
-            page = 1
-            firstPageLoads += 1
-        }
-        defer {
-            if firstPage { firstPageLoads -= 1 }
-        }
-        // 请求并行后，换了榜单 / 分类时慢的那次可能晚回来：每次加载领一个号，只有最新的能改界面。
+        let source = appState.selectedSource
+        let category = selectedCategory
+        let ranking = category == Self.rankingCategoryId
+        let requestedPage = firstPage ? 1 : page + 1
         let generation = loads.begin()
         loading = true
+        firstPageLoading = firstPage
+        loadMoreFailed = false
         error = nil
+        showingSaved = false
+
+        // 分类与榜单内容互不依赖，分类请求不阻塞首屏。
+        if firstPage, categoriesSource != source {
+            Task {
+                do {
+                    let fetched = try await CoreClient.shared.categories(source: source)
+                    guard loads.isCurrent(generation), appState.selectedSource == source else { return }
+                    var seen = Set<String>()
+                    categories = ([.all] + fetched).filter { seen.insert($0.name).inserted }
+                    categoriesSource = source
+                } catch {
+                    // 内容仍可浏览；下一次加载时重新尝试分类。
+                }
+            }
+        }
         do {
-            // 榜单列表（红果站源）先拿：它是核心里的固定列表，立刻返回（实测 0 秒），
-            // 拿到就能选中榜单、先放上次存下的那一页；分类列表冷启动要联网（实测约 4 秒），放在后面。
-            // 只在站源变化时拿一次；分类模式下拉取失败不报错（不影响看分类），榜单模式下拉取失败则报错。
-            if firstPage, appState.selectedSource == "hongguo",
-               rankingBoardsSource != appState.selectedSource {
-                do {
-                    let boards = try await CoreClient.shared.rankingBoards()
-                    guard loads.isCurrent(generation) else { return }
-                    rankingBoards = boards.filter { $0.source == "hongguo" }
-                    rankingBoardsSource = appState.selectedSource
-                } catch {
-                    if isRankingMode { throw error }
-                    // 分类模式：榜单拉取失败不阻塞，只展示分类。
+            if firstPage, source == "hongguo", rankingBoardsSource != source {
+                let boards = try await CoreClient.shared.rankingBoards()
+                guard loads.isCurrent(generation), appState.selectedSource == source, selectedCategory == category else { return }
+                rankingBoards = boards.filter { $0.source == "hongguo" }
+                rankingBoardsSource = source
+            }
+            if ranking, selectedBoard.isEmpty || !rankingBoards.contains(where: { $0.id == selectedBoard }) {
+                let nextBoard = rankingBoards.first?.id ?? ""
+                if selectedBoard != nextBoard {
+                    selectedBoard = nextBoard
+                    // loadKey 变化会启动新请求。
+                    return
                 }
             }
-            if isRankingMode,
-               selectedBoard.isEmpty || !rankingBoards.contains(where: { $0.id == selectedBoard }) {
-                // 榜单模式：默认选中第一个榜。
-                selectedBoard = rankingBoards.first?.id ?? ""
-            }
-            // 首屏还空着：先放上次存下的内容（榜单快照或核心缓存的片库），再联网取新的。
-            if firstPage, items.isEmpty, !isRankingMode || !selectedBoard.isEmpty {
-                await showSavedContent()
-                guard loads.isCurrent(generation) else { return }
-            }
-            // 分类列表：与模式无关，始终拉取，保证行里始终有子分类。
-            // 只在站源变化时拿一次；榜单模式下拉取失败不报错（不影响看榜单），分类模式下拉取失败则报错。
-            if firstPage, categoriesSource != appState.selectedSource {
-                do {
-                    let fetched = try await CoreClient.shared.categories(
-                        source: appState.selectedSource
-                    )
-                    guard loads.isCurrent(generation) else { return }
-                    // 核心返回的分类里可能自带「全部」，与本地的 .all 重复；
-                    // 按名称去重，保留第一个（即本地的 .all）。
-                    var seenNames = Set<String>()
-                    categories = ([.all] + fetched).filter { seenNames.insert($0.name).inserted }
-                    categoriesSource = appState.selectedSource
-                } catch {
-                    if !isRankingMode { throw error }
-                    // 榜单模式：分类拉取失败不阻塞，只展示榜单。
+            let board = selectedBoard
+            if firstPage {
+                let saved = await savedContent(source: source, category: category, board: board)
+                guard loads.isCurrent(generation), appState.selectedSource == source, selectedCategory == category, selectedBoard == board else { return }
+                if !saved.isEmpty {
+                    items = saved
+                    showingSaved = true
                 }
             }
-            if isRankingMode {
-                if selectedBoard.isEmpty {
+            let incoming: [Drama]
+            let more: Bool
+            let message: String
+            if ranking {
+                guard !board.isEmpty else {
                     items = []
                     hasMore = false
-                    warning = ""
-                } else {
-                    let board = selectedBoard
-                    let result = try await CoreClient.shared.rankings(board: board, page: page)
-                    guard loads.isCurrent(generation) else { return }
-                    if firstPage {
-                        items = result.items
-                        RankingSnapshotStore.shared.save(board: board, items: result.items)
-                    } else {
-                        items += result.items
-                    }
-                    hasMore = result.hasMore
-                    warning = result.warning
+                    loading = false
+                    firstPageLoading = false
+                    return
                 }
+                let result = try await CoreClient.shared.rankings(board: board, page: requestedPage)
+                incoming = result.items
+                more = result.hasMore
+                message = result.warning
             } else {
-                let result = try await CoreClient.shared.catalog(
-                    source: appState.selectedSource, page: page, category: selectedCategory
-                )
-                guard loads.isCurrent(generation) else { return }
-                if firstPage {
-                    items = result.items
-                } else {
-                    items += result.items
-                }
-                hasMore = result.hasMore
-                warning = result.warning
+                let result = try await CoreClient.shared.catalog(source: source, page: requestedPage, category: category)
+                incoming = result.items
+                more = result.hasMore
+                message = result.warning
             }
+            guard loads.isCurrent(generation), appState.selectedSource == source, selectedCategory == category, selectedBoard == board else { return }
+            if firstPage {
+                items = incoming
+                if ranking { RankingSnapshotStore.shared.save(board: board, items: incoming) }
+            } else {
+                var seen = Set(items.map(\.id))
+                items += incoming.filter { seen.insert($0.id).inserted }
+            }
+            page = requestedPage
+            hasMore = more
+            warning = message
         } catch {
-            guard loads.isCurrent(generation) else { return }
-            self.error = error.localizedDescription
+            guard loads.isCurrent(generation), appState.selectedSource == source, selectedCategory == category else { return }
+            self.error = UserFacingError.message(for: error)
+            loadMoreFailed = !firstPage
         }
+        guard loads.isCurrent(generation) else { return }
         showingSaved = false
         loading = false
+        firstPageLoading = false
     }
 
     private func loadMore() async {
         guard hasMore, !loading else { return }
-        page += 1
         await reload(firstPage: false)
     }
+
 }

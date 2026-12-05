@@ -31,12 +31,11 @@ struct SearchView: View {
             .playbackLauncher(launcher)
         }
         .onAppear {
-            model.source = appState.selectedSource
+            model.updateSource(appState.selectedSource)
             model.loadPopular()
         }
         .onChange(of: appState.selectedSource) { source in
-            model.source = source
-            model.loadPopular()
+            model.updateSource(source)
         }
     }
 }
