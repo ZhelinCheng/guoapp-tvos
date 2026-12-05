@@ -80,7 +80,7 @@ final class SearchModel: ObservableObject {
         loading = false
         loadPopular()
         if let key = LiveSearch.query(from: query) {
-            task = Task { await search(key) }
+            task = Task { await liveSearch(key) }
         }
     }
 
@@ -89,6 +89,7 @@ final class SearchModel: ObservableObject {
         guard text != query else { return }
         query = text
         error = nil
+        suggestions = []
         task?.cancel()
         task = Task { await liveSearch(text) }
     }
@@ -110,6 +111,8 @@ final class SearchModel: ObservableObject {
         }
         try? await Task.sleep(for: LiveSearch.debounce)
         guard !Task.isCancelled else { return }
+        let requestSource = source
+        async let words = CoreClient.shared.suggestions(query: key)
         if key != searchedQuery {
             await search(key)
         } else {
@@ -117,9 +120,9 @@ final class SearchModel: ObservableObject {
             loading = false
         }
         guard !Task.isCancelled else { return }
-        let words = (try? await CoreClient.shared.suggestions(query: key)) ?? []
-        guard !Task.isCancelled else { return }
-        suggestions = words.filter { $0 != key }
+        let fetched = (try? await words) ?? []
+        guard !Task.isCancelled, source == requestSource, LiveSearch.query(from: query) == key else { return }
+        suggestions = fetched.filter { $0 != key }
     }
 
     // MARK: - 搜索（业务逻辑与原版一致）
@@ -142,9 +145,8 @@ final class SearchModel: ObservableObject {
             // 被更新的关键词取代（核心取消了这次）：新的那次会自己更新状态。
             return
         } catch {
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, source == requestSource, LiveSearch.query(from: query) == key else { return }
             self.error = UserFacingError.message(for: error)
-            searchedQuery = key
         }
         guard !Task.isCancelled, source == requestSource, LiveSearch.query(from: query) == key else { return }
         loading = false

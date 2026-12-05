@@ -8,7 +8,7 @@ struct HomeView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var store: Store
     @StateObject private var launcher = PlaybackLauncher()
-    @State private var categories: [Category] = [.all]
+    @State private var categoriesBySource: [String: [Category]] = [:]
     @State private var selectedCategory = ""
     @State private var items: [Drama] = []
     @State private var page = 1
@@ -23,7 +23,6 @@ struct HomeView: View {
     /// 加载领号（LoadGeneration）：只有最新一次加载的结果能改界面。
     @State private var loads = LoadGeneration()
     @State private var error: String?
-    @State private var categoriesSource = ""
     @State private var rankingBoards: [RankingBoard] = []
     @State private var selectedBoard = ""
     @State private var rankingBoardsSource = ""
@@ -72,6 +71,9 @@ struct HomeView: View {
             .task(id: loadKey) {
                 await reload(firstPage: true)
             }
+            .onChange(of: appState.selectedSource) { source in
+                selectedCategory = source == "hongguo" ? Self.rankingCategoryId : ""
+            }
         }
     }
 
@@ -116,16 +118,21 @@ struct HomeView: View {
             TheaterSkeleton()
         } else if let error, items.isEmpty {
             TVFailureView(message: UserFacingError.message(for: error)) {
-                Task { await reload(firstPage: true) }
+                Task { if loadMoreFailed { await loadMore() } else { await reload(firstPage: true) } }
             }
             .padding(.vertical, 90)
         } else if items.isEmpty {
-            TVStatusView(
-                icon: "sparkles",
-                title: "暂无内容",
-                message: "换个分类或站源看看。",
-                expands: false
-            )
+            VStack(spacing: 24) {
+                TVStatusView(
+                    icon: "sparkles",
+                    title: "暂无内容",
+                    message: "换个分类或站源看看。",
+                    expands: false
+                )
+                if hasMore {
+                    Button("加载更多") { Task { await loadMore() } }
+                }
+            }
             .padding(.vertical, 90)
         } else {
             VStack(spacing: 32) {
@@ -147,6 +154,8 @@ struct HomeView: View {
                 if loading && !isSwitching && !showingSaved {
                     TVLoadingView("正在加载更多…")
                         .padding(.vertical, 24)
+                } else if hasMore && error == nil {
+                    Button("加载更多") { Task { await loadMore() } }
                 }
             }
             .opacity(isSwitching ? 0.5 : 1)
@@ -202,7 +211,7 @@ struct HomeView: View {
                         }
                     }
                 }
-                ForEach(categories) { category in
+                ForEach(categoriesBySource[appState.selectedSource] ?? [.all]) { category in
                     TVChip(title: category.name, isSelected: category.id == selectedCategory) {
                         selectedCategory = category.id
                     }
@@ -221,6 +230,7 @@ struct HomeView: View {
         let ranking = category == Self.rankingCategoryId
         let requestedPage = firstPage ? 1 : page + 1
         let generation = loads.begin()
+        if firstPage { hasMore = false }
         loading = true
         firstPageLoading = firstPage
         loadMoreFailed = false
@@ -228,14 +238,12 @@ struct HomeView: View {
         showingSaved = false
 
         // 分类与榜单内容互不依赖，分类请求不阻塞首屏。
-        if firstPage, categoriesSource != source {
+        if firstPage, categoriesBySource[source] == nil {
             Task {
                 do {
                     let fetched = try await CoreClient.shared.categories(source: source)
-                    guard loads.isCurrent(generation), appState.selectedSource == source else { return }
                     var seen = Set<String>()
-                    categories = ([.all] + fetched).filter { seen.insert($0.name).inserted }
-                    categoriesSource = source
+                    categoriesBySource[source] = ([.all] + fetched).filter { seen.insert($0.name).inserted }
                 } catch {
                     // 内容仍可浏览；下一次加载时重新尝试分类。
                 }

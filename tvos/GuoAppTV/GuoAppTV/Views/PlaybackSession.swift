@@ -297,6 +297,9 @@ final class PlaybackSession: ObservableObject {
     // MARK: - 播放器事件
 
     func handleEnded() {
+        if loadedIndex == currentIndex, controller.progress.duration > 0 {
+            saveProgress(position: controller.progress.duration, duration: controller.progress.duration)
+        }
         if autoAdvance, currentIndex + 1 < episodes.count {
             if promoteStandby(for: currentIndex + 1) { return }
             discardStandby()
