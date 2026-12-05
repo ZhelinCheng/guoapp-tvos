@@ -33,6 +33,15 @@ struct PlaybackRulesTests {
         ) == nil)
     }
 
+    @Test func standbyLeadTimeAccountsForPlaybackSpeed() {
+        #expect(PlaybackRules.shouldPrepareStandby(position: 90, duration: 100, speed: 1))
+        #expect(!PlaybackRules.shouldPrepareStandby(position: 89, duration: 100, speed: 1))
+        #expect(PlaybackRules.shouldPrepareStandby(position: 80, duration: 100, speed: 2))
+        #expect(!PlaybackRules.shouldPrepareStandby(position: 94, duration: 100, speed: 0.5))
+        #expect(PlaybackRules.shouldPrepareStandby(position: 95, duration: 100, speed: 0.5))
+        #expect(!PlaybackRules.shouldPrepareStandby(position: 100, duration: 100, speed: 1))
+    }
+
     @Test func saveThrottle() {
         #expect(!PlaybackRules.shouldSaveProgress(position: 4.9, lastSaved: 0))
         #expect(PlaybackRules.shouldSaveProgress(position: 5, lastSaved: 0))

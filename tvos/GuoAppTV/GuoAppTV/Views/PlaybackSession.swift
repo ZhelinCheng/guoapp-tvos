@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// 一次看剧的分集逻辑：起播、换集、播完自动下一集、失败换线路、预取下一集、落盘进度、退出时释放会话。
 /// 全屏播放页与推荐页的 hero 共用；控件、焦点、弹窗等界面留在各自的视图里。
@@ -7,8 +8,13 @@ import Foundation
 final class PlaybackSession: ObservableObject {
     let drama: Drama
     let episodes: [Episode]
-    let controller: PlayerController
+    @Published private(set) var controller: PlayerController
+    @Published private var standby: PlayerController?
+    var surfaceControllers: [PlayerController] {
+        [controller, standby].compactMap { $0 }
+    }
     private let store: Store
+    private let preparesNextEpisode: Bool
 
     @Published private(set) var currentIndex: Int
     @Published private(set) var plan: PlaybackPlan?
@@ -32,6 +38,7 @@ final class PlaybackSession: ObservableObject {
     }
 
     private var startPosition: Double
+    private var loadedIndex: Int?
     private var lastSavedPosition = -1.0
     /// 下一集预取好的播放计划（还剩 60 秒时后台解析好，切集时直接用）。
     /// 当前这集的播放地址是在本机播放服务的第几代时拿到的（见 GatewayGeneration）。
@@ -41,19 +48,23 @@ final class PlaybackSession: ObservableObject {
     /// 预取针对的分集下标（成功或失败都记录，避免失败后反复重试刷接口）。
     private var prefetchedIndex: Int?
     private var prefetchTask: Task<Void, Never>?
+    private var prefetchID: UUID?
+    private var attemptedStandbyIndex: Int?
     /// 下一集媒体预热（拉播放列表与首个分片，让 CDN 边缘与代理连接先热起来）。
     private var warmTask: Task<Void, Never>?
     /// 当前这次换集 / 重试的加载：新的加载开始或停止时取消旧的，
     /// 只让最后一次加载起播（load() 在解析返回后检查取消）。
     private var loadTask: Task<Void, Never>?
 
-    init(drama: Drama, episodes: [Episode], startIndex: Int, startPosition: Double, store: Store, controller: PlayerController) {
+    init(drama: Drama, episodes: [Episode], startIndex: Int, startPosition: Double, store: Store, controller: PlayerController, preparesNextEpisode: Bool = false) {
         self.drama = drama
         self.episodes = episodes
         self.store = store
         self.controller = controller
+        self.preparesNextEpisode = preparesNextEpisode
         self.currentIndex = startIndex
         self.startPosition = startPosition
+        if preparesNextEpisode { bindActiveEvents(to: controller) }
     }
 
     // MARK: - 偏好（与设置页的 @AppStorage 同键同默认值，调用时读取）
@@ -75,6 +86,7 @@ final class PlaybackSession: ObservableObject {
     }
 
     func retry() {
+        cancelNextEpisodePreparation()
         startLoad()
     }
 
@@ -84,15 +96,12 @@ final class PlaybackSession: ObservableObject {
     func playEpisode(at index: Int) {
         guard index != currentIndex, episodes.indices.contains(index) else { return }
         saveProgress()
+        if promoteStandby(for: index) { return }
+        discardStandby()
+        loadedIndex = nil
         controller.unload()
         if !PlaybackRules.keepsPrefetch(prefetchedIndex: prefetchedIndex, target: index) {
-            if let stale = prefetchedPlan {
-                Task { try? await CoreClient.shared.release(session: stale.session) }
-            }
-            prefetchedPlan = nil
-            prefetchedIndex = nil
-            warmTask?.cancel()
-            warmTask = nil
+            cancelNextEpisodePreparation()
         }
         currentIndex = index
         startPosition = 0
@@ -104,23 +113,34 @@ final class PlaybackSession: ObservableObject {
     func stop() {
         saveProgress()
         controller.stop()
+        loadedIndex = nil
+        cancelNextEpisodePreparation()
+        loadTask?.cancel()
+        loadTask = nil
+        releasePlan(plan)
+        plan = nil
+    }
+
+    func cancelNextEpisodePreparation() {
+        discardStandby()
+        attemptedStandbyIndex = nil
+        prefetchID = nil
         prefetchTask?.cancel()
         prefetchTask = nil
         warmTask?.cancel()
         warmTask = nil
-        loadTask?.cancel()
-        loadTask = nil
-        let sessions = [plan?.session, prefetchedPlan?.session].compactMap { $0 }
+        releasePlan(prefetchedPlan)
         prefetchedPlan = nil
         prefetchedIndex = nil
-        Task {
-            for session in sessions {
-                try? await CoreClient.shared.release(session: session)
-            }
-        }
+    }
+
+    private func releasePlan(_ plan: PlaybackPlan?) {
+        guard let plan else { return }
+        Task { try? await CoreClient.shared.release(session: plan.session) }
     }
 
     private func startLoad() {
+        loadedIndex = nil
         loadTask?.cancel()
         loadTask = Task { await load() }
     }
@@ -147,10 +167,13 @@ final class PlaybackSession: ObservableObject {
             warmTask?.cancel()
             warmTask = nil
             if let cached {
-                plan = cached
-                planGeneration = prefetchedGeneration
-                controller.play(plan: cached, start: startPosition, danmakuEnabled: danmakuEnabled, speed: playbackSpeed, enhancement: videoEnhancement)
-                return
+                let generation = await CoreClient.shared.gatewayGeneration
+                if !Task.isCancelled, generation == prefetchedGeneration {
+                    play(cached, generation: generation)
+                    return
+                }
+                releasePlan(cached)
+                guard !Task.isCancelled else { return }
             }
             // 预取失败过：直接走正常解析（不重试预取）。
         }
@@ -159,15 +182,101 @@ final class PlaybackSession: ObservableObject {
                 drama: drama, episode: episode, quality: preferredQuality
             )
             let generation = await CoreClient.shared.gatewayGeneration
-            guard !Task.isCancelled else { return }
-            plan = resolved
-            planGeneration = generation
-            controller.play(plan: resolved, start: startPosition, danmakuEnabled: danmakuEnabled, speed: playbackSpeed, enhancement: videoEnhancement)
+            guard !Task.isCancelled else {
+                releasePlan(resolved)
+                return
+            }
+            play(resolved, generation: generation)
         } catch {
             guard !Task.isCancelled else { return }
             DiagnosticLog.record("resolve failed: \(error.localizedDescription)")
             self.error = error.localizedDescription
         }
+    }
+
+    private func play(_ next: PlaybackPlan, generation: GatewayGeneration) {
+        let previous = plan
+        plan = next
+        planGeneration = generation
+        loadedIndex = currentIndex
+        controller.play(plan: next, start: startPosition, danmakuEnabled: danmakuEnabled, speed: playbackSpeed, enhancement: videoEnhancement)
+        if previous?.session != next.session { releasePlan(previous) }
+    }
+
+    // MARK: - 全屏备用播放器
+
+    private func bindActiveEvents(to player: PlayerController) {
+        player.onEnded = { [weak self, weak player] in
+            guard let self, player === controller, loadedIndex == currentIndex else { return }
+            handleEnded()
+        }
+        player.onFailed = { [weak self, weak player] in
+            Task { @MainActor [weak self, weak player] in
+                guard let self, player === controller, loadedIndex == currentIndex else { return }
+                await handleFailed()
+            }
+        }
+    }
+
+    private func prepareStandbyIfNeeded(position: Double, duration: Double) {
+        let index = currentIndex + 1
+        guard preparesNextEpisode, autoAdvance, standby == nil, attemptedStandbyIndex != index,
+              prefetchedIndex == index, let prefetchedPlan, prefetchedGeneration == planGeneration,
+              !controller.isPaused, UIApplication.shared.applicationState == .active,
+              PlaybackRules.shouldPrepareStandby(position: position, duration: duration, speed: playbackSpeed)
+        else { return }
+
+        attemptedStandbyIndex = index
+        warmTask?.cancel()
+        warmTask = nil
+        let player = PlayerController()
+        player.onFailed = { [weak self, weak player] in
+            // Leave the resolved plan available for the ordinary single-player path.
+            Task { @MainActor [weak self, weak player] in
+                guard let self, let player, player === standby else { return }
+                discardStandby()
+            }
+        }
+        player.onEnded = player.onFailed
+        standby = player
+        player.prepareStandby(plan: prefetchedPlan, speed: playbackSpeed, enhancement: videoEnhancement)
+    }
+
+    private func discardStandby() {
+        standby?.stop()
+        standby = nil
+    }
+
+    private func promoteStandby(for index: Int) -> Bool {
+        guard index == prefetchedIndex, let next = prefetchedPlan, let standby, standby.isStandbyReady,
+              prefetchedGeneration == planGeneration, UIApplication.shared.applicationState == .active
+        else { return false }
+
+        let previous = controller
+        let previousPlan = plan
+        previous.retire()
+        loadTask?.cancel()
+        loadTask = nil
+        prefetchedPlan = nil
+        prefetchedIndex = nil
+        attemptedStandbyIndex = nil
+        plan = next
+        currentIndex = index
+        loadedIndex = index
+        startPosition = 0
+        lastSavedPosition = -1
+        error = nil
+        bindActiveEvents(to: standby)
+        controller = standby
+        self.standby = nil
+        standby.activateStandby(speed: playbackSpeed, danmakuEnabled: danmakuEnabled)
+        DiagnosticLog.record("episode \(episodes[index].number) switched using the prepared player")
+        Task {
+            // Stop the old instance after enabling the new one; Vulkan teardown can block.
+            previous.stop()
+            if previousPlan?.session != next.session { releasePlan(previousPlan) }
+        }
+        return true
     }
 
     /// 播放器报失败时记下原因：mpv 的错误、本机播放服务还在不在、它对这个地址回了什么
@@ -189,6 +298,8 @@ final class PlaybackSession: ObservableObject {
 
     func handleEnded() {
         if autoAdvance, currentIndex + 1 < episodes.count {
+            if promoteStandby(for: currentIndex + 1) { return }
+            discardStandby()
             currentIndex += 1
             startPosition = 0
             lastSavedPosition = -1
@@ -200,26 +311,36 @@ final class PlaybackSession: ObservableObject {
 
     func handleFailed() async {
         guard let plan else { return }
+        let failedIndex = currentIndex
+        let failedController = controller
+        cancelNextEpisodePreparation()
         recordFailure(of: plan)
         // App 挂起期间系统回收了核心的本机播放服务（见 GatewayGeneration）：这个地址是在那之前拿到的，
         // 连不上不是片源的问题。让核心恢复服务，从刚才的位置重新起播，不显示「播放失败」。
         await CoreClient.shared.reviveGateway()
         let generation = await CoreClient.shared.gatewayGeneration
-        guard self.plan?.session == plan.session else { return }
+        guard currentIndex == failedIndex, loadedIndex == failedIndex, controller === failedController,
+              self.plan?.session == plan.session else { return }
         if generation != planGeneration {
             DiagnosticLog.record("playback restarted: the gateway was lost since this episode started")
             let position = controller.progress.position
             if position > 0 { startPosition = position }
-            Task { try? await CoreClient.shared.release(session: plan.session) }
             startLoad()
             return
         }
         if plan.hasAlternative {
             do {
                 let next = try await CoreClient.shared.fallback(plan: plan)
-                self.plan = next
-                controller.play(plan: next, start: 0, danmakuEnabled: danmakuEnabled, speed: playbackSpeed, enhancement: videoEnhancement)
+                guard currentIndex == failedIndex, loadedIndex == failedIndex, controller === failedController,
+                      self.plan?.session == plan.session else {
+                    if next.session != plan.session { releasePlan(next) }
+                    return
+                }
+                startPosition = 0
+                play(next, generation: generation)
             } catch {
+                guard currentIndex == failedIndex, loadedIndex == failedIndex, controller === failedController,
+                      self.plan?.session == plan.session else { return }
                 self.error = error.localizedDescription
             }
         } else {
@@ -229,16 +350,18 @@ final class PlaybackSession: ObservableObject {
     }
 
     func handleProgress(position: Double, duration: Double) {
-        guard position > 0, duration > 0 else { return }
+        guard loadedIndex == currentIndex, position > 0, duration > 0 else { return }
+        if preparesNextEpisode, UIApplication.shared.applicationState != .active { return }
         maybePrefetchNext(position: position, duration: duration)
+        prepareStandbyIfNeeded(position: position, duration: duration)
         // 与 Dart 侧一致：约每 5 秒落一次进度，避免频繁写盘。
         guard PlaybackRules.shouldSaveProgress(position: position, lastSaved: lastSavedPosition) else { return }
         lastSavedPosition = position
         saveProgress(position: position, duration: duration)
     }
 
-    /// 当前集还剩 60 秒时，后台解析下一集播放地址（预取），解析成功再预热媒体通道。
-    /// 切集时直接用预取好的计划，免去再等解析地址。
+    /// 当前集还剩 60 秒时，后台解析下一集播放地址。支持备用播放器时由它负责媒体加载，
+    /// 其余场景继续用 URLSession 预热媒体通道。
     private func maybePrefetchNext(position: Double, duration: Double) {
         guard let nextIndex = PlaybackRules.prefetchIndex(
             position: position,
@@ -250,8 +373,15 @@ final class PlaybackSession: ObservableObject {
         ) else { return }
         prefetchedIndex = nextIndex
         let episode = episodes[nextIndex]
+        let id = UUID()
+        prefetchID = id
         prefetchTask = Task {
-            defer { prefetchTask = nil }
+            defer {
+                if prefetchID == id {
+                    prefetchID = nil
+                    prefetchTask = nil
+                }
+            }
             guard let plan = try? await CoreClient.shared.resolve(
                 drama: drama, episode: episode, quality: preferredQuality
             ) else { return }
@@ -259,18 +389,22 @@ final class PlaybackSession: ObservableObject {
             // 解析完成时若用户已不在触发那集（已切走/已退出），
             // 预取的计划用不上，释放其会话避免泄漏；
             // 若已经自动切到这一集（load() 在等这份计划），同样算命中。
-            guard !Task.isCancelled, currentIndex + 1 == nextIndex || currentIndex == nextIndex else {
-                try? await CoreClient.shared.release(session: plan.session)
+            guard !Task.isCancelled, prefetchID == id, prefetchedIndex == nextIndex,
+                  currentIndex + 1 == nextIndex || currentIndex == nextIndex else {
+                releasePlan(plan)
                 return
             }
             prefetchedGeneration = generation
             prefetchedPlan = plan
-            warmUpNextMedia(plan: plan)
+            prepareStandbyIfNeeded(position: controller.progress.position, duration: controller.progress.duration)
+            if (!preparesNextEpisode || !autoAdvance), currentIndex != nextIndex {
+                warmUpNextMedia(plan: plan)
+            }
         }
     }
 
     func saveProgress(position: Double? = nil, duration: Double? = nil) {
-        guard currentIndex < episodes.count else { return }
+        guard loadedIndex == currentIndex, currentIndex < episodes.count else { return }
         let position = position ?? controller.progress.position
         let duration = duration ?? controller.progress.duration
         guard position > 0, duration > 0, saveGate(position) else { return }

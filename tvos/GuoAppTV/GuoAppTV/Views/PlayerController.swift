@@ -15,6 +15,7 @@ import UIKit
 /// eventQueue 上调用，因此这里的 @unchecked Sendable 有库的线程安全保证兜底。
 private struct MpvHandle: @unchecked Sendable {
     let raw: OpaquePointer
+    let id: UUID
 }
 
 /// wakeup 回调的上下文：只在创建时写入、此后只读，随句柄一起释放。
@@ -34,7 +35,7 @@ private func mpvWakeup(_ rawContext: UnsafeMutableRawPointer?) {
     let controller = context.controller.takeUnretainedValue()
     let handle = context.handle
     controller.eventQueue.async {
-        controller.drainEvents(handle: handle.raw)
+        controller.drainEvents(handle: handle)
     }
 }
 
@@ -52,6 +53,20 @@ final class PlayerController: NSObject, ObservableObject {
     @Published var progress = PlaybackProgress(position: 0, duration: 0)
     @Published var endedToken = 0
     @Published var failedToken = 0
+    var onEnded: (@MainActor () -> Void)?
+    var onFailed: (@MainActor () -> Void)?
+    var hasReadyStandbyFrame: Bool {
+        guard didRestartStandbyPlayback, videoSize != nil else { return false }
+#if targetEnvironment(simulator)
+        // The simulator SDK omits drawable presentation callbacks.
+        return true
+#else
+        return hasPresentedStandbyFrame
+#endif
+    }
+    var isStandbyReady: Bool {
+        hasReadyStandbyFrame && failedToken == 0 && endedToken == 0
+    }
     /// 临时诊断面板内容：播放状态、音视频编码、硬解、解密、播放地址。
     @Published var debugInfo = ""
     /// 是否已暂停（播放控件显示暂停 / 播放图标、暂停时不自动隐藏控件）。
@@ -69,6 +84,14 @@ final class PlayerController: NSObject, ObservableObject {
     /// 所以 hero 的图层固定铺满画布、从不改尺寸，由这里给的边距把画面摆到面板上（HeroLayout.mpvMargins）。
     /// 起播前按 nil 设一次，mpv 报告视频参数（VIDEO_RECONFIG）后按实际尺寸再设。全屏播放不设。
     var framing: ((CGSize?) -> [String: String])?
+    private var isStandby = false
+    private var managesIdleTimer = true
+    private var didRestartStandbyPlayback = false
+#if !targetEnvironment(simulator)
+    private var hasPresentedStandbyFrame = false
+#endif
+    private var handleID: UUID?
+    private var firstPlaylistEntryID: Int64?
 
     /// 事件队列：mpv 事件泵跑在这里；销毁时同步等它排空，避免句柄悬空。
     nonisolated let eventQueue = DispatchQueue(label: "com.duanju.guoapp.tv.mpv-events")
@@ -85,6 +108,7 @@ final class PlayerController: NSObject, ObservableObject {
     private var activePlan: PlaybackPlan?
     private var activeDanmakuEnabled = true
     private var activeEnhancement = false
+    private var activeSpeed = 1.0
     private var pendingPlay: (plan: PlaybackPlan, start: Double, danmakuEnabled: Bool, speed: Double, enhancement: Bool)?
     private let overlay = DanmakuOverlayView()
     private let danmaku = DanmakuEngine()
@@ -116,7 +140,7 @@ final class PlayerController: NSObject, ObservableObject {
         installBackgroundObservers()
         if layerChanged, let activePlan {
             // 视图重建导致 Metal 层换了：mpv 需重建并指向新层，从当前位置续播。
-            startPlayback(plan: activePlan, start: progress.position, danmakuEnabled: activeDanmakuEnabled, enhancement: activeEnhancement)
+            startPlayback(plan: activePlan, start: progress.position, danmakuEnabled: activeDanmakuEnabled, speed: activeSpeed, enhancement: activeEnhancement)
             return
         }
         if let pending = pendingPlay {
@@ -133,6 +157,33 @@ final class PlayerController: NSObject, ObservableObject {
             return
         }
         startPlayback(plan: plan, start: start, danmakuEnabled: danmakuEnabled, speed: speed, enhancement: enhancement)
+    }
+
+    func prepareStandby(plan: PlaybackPlan, speed: Double, enhancement: Bool) {
+        isStandby = true
+        startsPaused = true
+        managesIdleTimer = false
+        play(plan: plan, start: 0, danmakuEnabled: false, speed: speed, enhancement: enhancement)
+    }
+
+    func activateStandby(speed: Double, danmakuEnabled: Bool) {
+        setDanmakuEnabled(danmakuEnabled)
+        // Still paused at the opening frame. Apply speed without seeking away from it.
+        if let handle = mpv {
+            _ = mpv_set_property_string(handle, "speed", String(speed))
+            activeSpeed = speed
+        }
+        isStandby = false
+        startsPaused = false
+        managesIdleTimer = true
+        setFlag("mute", false)
+        resume()
+    }
+
+    func retire() {
+        managesIdleTimer = false
+        setFlag("mute", true)
+        pause()
     }
 
     func stop() {
@@ -197,10 +248,12 @@ final class PlayerController: NSObject, ObservableObject {
     /// 新集解析好后 play() 复用句柄直接 loadfile，省掉销毁重建。
     /// 与 halt() 的区别：halt 连句柄一起销毁，出错停掉与图层更换时用。
     func unload() {
+        firstPlaylistEntryID = nil
         if mpv != nil {
             command(["stop"])
         }
         activePlan = nil
+        resetStandbyReadiness()
         pendingPlay = nil
         progress = PlaybackProgress(position: 0, duration: 0)
         isPaused = false
@@ -226,6 +279,7 @@ final class PlayerController: NSObject, ObservableObject {
     /// 暂停 / 停止 / 切后台时恢复，屏保才能正常出现。
     /// 注意：mpv 不是 AVPlayer，系统不知道在播视频，必须手动关空闲计时器。
     private func updateIdleTimer() {
+        guard managesIdleTimer else { return }
         UIApplication.shared.isIdleTimerDisabled = PlaybackRules.disablesIdleTimer(
             hasPlayer: mpv != nil, paused: getFlag("pause"), keepsScreenAwake: keepsScreenAwake
         )
@@ -242,6 +296,8 @@ final class PlayerController: NSObject, ObservableObject {
     /// （mpv ao_avfoundation.m：device_buffer = samplerate * 2）。只改 speed 时这 2 秒旧倍速音频
     /// 要先播完，画面停顿或音画不同步 2～4 秒；跳转会清空缓冲、重新对齐音画，新倍速立即生效。
     func setSpeed(_ speed: Double) {
+        activeSpeed = speed
+        pendingPlay?.speed = speed
         guard let handle = mpv else { return }
         let previous = getDouble("speed")
         var value = speed
@@ -305,7 +361,7 @@ final class PlayerController: NSObject, ObservableObject {
         danmaku.configure(plan: plan, enabled: danmakuEnabled)
         guard let url = URL(string: plan.url) else {
             debugInfo = "播放地址无效"
-            failedToken += 1
+            reportFailure()
             return
         }
         guard let layer = metalLayer else {
@@ -319,6 +375,8 @@ final class PlayerController: NSObject, ObservableObject {
         activePlan = plan
         activeDanmakuEnabled = danmakuEnabled
         activeEnhancement = enhancement
+        activeSpeed = speed
+        resetStandbyReadiness()
         progress = PlaybackProgress(position: 0, duration: 0)
         videoSize = nil
         debugInfo = "正在加载…"
@@ -327,7 +385,7 @@ final class PlayerController: NSObject, ObservableObject {
             // 复用句柄换集：只更新逐集选项再 loadfile，跳过销毁与重新初始化
             // （mpv_initialize 连带 gpu-next / 硬解 / 音频初始化，是切集卡顿的大头）。
             applyPerFileOptions(handle, plan: plan, start: start, speed: speed, enhancement: enhancement)
-            command(["loadfile", url.absoluteString, "replace"])
+            loadFile(url)
             isPaused = getFlag("pause")
             updateIdleTimer()
             return
@@ -336,7 +394,7 @@ final class PlayerController: NSObject, ObservableObject {
 
         guard let handle = mpv_create() else {
             debugInfo = "创建播放器失败"
-            failedToken += 1
+            reportFailure()
             return
         }
         mpv = handle
@@ -376,6 +434,9 @@ final class PlayerController: NSObject, ObservableObject {
         if startsPaused {
             _ = mpv_set_option_string(handle, "pause", "yes")
         }
+        if isStandby {
+            _ = mpv_set_option_string(handle, "mute", "yes")
+        }
         for (name, value) in framing?(nil) ?? [:] {
             _ = mpv_set_option_string(handle, name, value)
         }
@@ -383,27 +444,52 @@ final class PlayerController: NSObject, ObservableObject {
         let initStatus = mpv_initialize(handle)
         guard initStatus >= 0 else {
             debugInfo = "初始化失败: \(String(cString: mpv_error_string(initStatus)))"
-            failedToken += 1
             destroyMpv()
+            reportFailure()
             return
         }
+        let id = UUID()
+        handleID = id
+#if !targetEnvironment(simulator)
+        if isStandby {
+            (layer as? MetalLayer)?.observePresentation { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.handleID == id else { return }
+                    self.hasPresentedStandbyFrame = true
+                }
+            }
+        }
+#endif
         let contextPointer = UnsafeMutablePointer<MpvWakeupContext>.allocate(capacity: 1)
         contextPointer.initialize(to: MpvWakeupContext(
-            controller: Unmanaged.passUnretained(self), handle: MpvHandle(raw: handle)
+            controller: Unmanaged.passUnretained(self), handle: MpvHandle(raw: handle, id: id)
         ))
         wakeupContext = contextPointer
         mpv_set_wakeup_callback(handle, mpvWakeup, contextPointer)
-        command(["loadfile", url.absoluteString, "replace"])
+        loadFile(url)
         isPaused = getFlag("pause")
         startProgressTimer()
         updateIdleTimer()
     }
 
+    private func resetStandbyReadiness() {
+        didRestartStandbyPlayback = false
+#if !targetEnvironment(simulator)
+        hasPresentedStandbyFrame = false
+#endif
+    }
+
     private func destroyMpv() {
+#if !targetEnvironment(simulator)
+        (handleLayer as? MetalLayer)?.cancelPresentationObservation()
+#endif
+        handleID = nil
+        firstPlaylistEntryID = nil
+        resetStandbyReadiness()
         progressTimer?.invalidate()
         progressTimer = nil
         // 播放器销毁时恢复系统空闲计时器，屏保才能正常出现。
-        UIApplication.shared.isIdleTimerDisabled = false
+        if managesIdleTimer { UIApplication.shared.isIdleTimerDisabled = false }
         guard let handle = mpv else { return }
         mpv = nil
         handleLayer = nil
@@ -421,31 +507,58 @@ final class PlayerController: NSObject, ObservableObject {
 
     // MARK: - mpv 事件泵（事件队列线程，不碰 @MainActor 状态）
 
-    /// 排空挂起的 mpv 事件；只处理播完 / 失败，其余忽略。
+    /// 排空挂起的 mpv 事件，分发播放状态与画面变更。
     /// wait_event 超时 0 = 立即返回，不阻塞。
-    nonisolated func drainEvents(handle: OpaquePointer) {
+    fileprivate nonisolated func drainEvents(handle: MpvHandle) {
+        let id = handle.id
         while true {
-            guard let event = mpv_wait_event(handle, 0) else { return }
+            guard let event = mpv_wait_event(handle.raw, 0) else { return }
             let eventId = event.pointee.event_id
             if eventId == MPV_EVENT_NONE || eventId == MPV_EVENT_SHUTDOWN { return }
             if eventId == MPV_EVENT_VIDEO_RECONFIG {
-                Task { @MainActor [weak self] in self?.videoReconfigured() }
+                Task { @MainActor [weak self] in
+                    guard let self, self.handleID == id else { return }
+                    self.videoReconfigured()
+                }
+            }
+            if eventId == MPV_EVENT_PLAYBACK_RESTART {
+                Task { @MainActor [weak self] in
+                    guard let self, self.handleID == id, self.isStandby else { return }
+                    self.didRestartStandbyPlayback = true
+                }
             }
             if eventId == MPV_EVENT_END_FILE {
                 let endFile = event.pointee.data
                     .assumingMemoryBound(to: mpv_event_end_file.self).pointee
+                let entryID = endFile.playlist_entry_id
                 if endFile.reason == MPV_END_FILE_REASON_EOF {
-                    Task { @MainActor [weak self] in self?.endedToken += 1 }
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isCurrentFile(handleID: id, entryID: entryID) else { return }
+                        self.endedToken += 1
+                        self.onEnded?()
+                    }
                 } else if endFile.reason == MPV_END_FILE_REASON_ERROR {
                     let message = String(cString: mpv_error_string(endFile.error))
                     Task { @MainActor [weak self] in
-                        self?.lastError = message
-                        self?.failedToken += 1
+                        guard let self, self.isCurrentFile(handleID: id, entryID: entryID) else { return }
+                        self.lastError = message
+                        self.reportFailure()
                     }
                 }
                 // STOP / QUIT / REDIRECT：忽略。
             }
         }
+    }
+
+    private func isCurrentFile(handleID: UUID, entryID: Int64) -> Bool {
+        // A redirect may insert a new entry, but a replaced file always has an older ID.
+        guard self.handleID == handleID, let firstPlaylistEntryID else { return false }
+        return entryID >= firstPlaylistEntryID
+    }
+
+    private func reportFailure() {
+        failedToken += 1
+        onFailed?()
     }
 
     // MARK: - 进度与诊断
@@ -527,7 +640,7 @@ final class PlayerController: NSObject, ObservableObject {
         guard let handle = mpv else { return }
         wasPlayingBeforeBackground = !getFlag("pause")
         setFlag("pause", true)
-        UIApplication.shared.isIdleTimerDisabled = false
+        if managesIdleTimer { UIApplication.shared.isIdleTimerDisabled = false }
         _ = mpv_set_option_string(handle, "vid", "no")
     }
 
@@ -542,8 +655,29 @@ final class PlayerController: NSObject, ObservableObject {
 
     // MARK: - mpv 属性读写
 
-    private func command(_ args: [String]) {
-        guard let handle = mpv else { return }
+    private func loadFile(_ url: URL) {
+        firstPlaylistEntryID = nil
+        var result = mpv_node()
+        let status = command(["loadfile", url.absoluteString, "replace"], result: &result)
+        guard status >= 0 else {
+            lastError = String(cString: mpv_error_string(status))
+            reportFailure()
+            return
+        }
+        defer { mpv_free_node_contents(&result) }
+        guard result.format == MPV_FORMAT_NODE_MAP, let list = result.u.list?.pointee else { return }
+        for index in 0..<Int(list.num) {
+            let value = list.values[index]
+            if let key = list.keys[index], String(cString: key) == "playlist_entry_id", value.format == MPV_FORMAT_INT64 {
+                firstPlaylistEntryID = value.u.int64
+                return
+            }
+        }
+    }
+
+    @discardableResult
+    private func command(_ args: [String], result: UnsafeMutablePointer<mpv_node>? = nil) -> Int32 {
+        guard let handle = mpv else { return MPV_ERROR_UNINITIALIZED.rawValue }
         // 逐个追加：strdup 返回可变指针，append 的参数类型触发单值隐式转换；
         // 用 map 时闭包返回值类型推断不到不可变指针，编译报错。
         var cArgs: [UnsafePointer<CChar>?] = []
@@ -552,13 +686,11 @@ final class PlayerController: NSObject, ObservableObject {
             cArgs.append(strdup(arg))
         }
         cArgs.append(nil)
-        cArgs.withUnsafeMutableBufferPointer { buffer in
-            _ = mpv_command(handle, buffer.baseAddress)
+        defer {
+            for pointer in cArgs { free(UnsafeMutablePointer(mutating: pointer)) }
         }
-        for pointer in cArgs {
-            if let pointer {
-                free(UnsafeMutablePointer(mutating: pointer))
-            }
+        return cArgs.withUnsafeMutableBufferPointer { buffer in
+            mpv_command_ret(handle, buffer.baseAddress, result)
         }
     }
 

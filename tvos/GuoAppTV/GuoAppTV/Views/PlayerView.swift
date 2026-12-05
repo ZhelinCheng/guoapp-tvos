@@ -1,4 +1,8 @@
 import Libmpv
+#if !targetEnvironment(simulator)
+import Metal
+import os
+#endif
 import QuartzCore
 import SwiftUI
 import UIKit
@@ -146,6 +150,39 @@ struct PlaybackProgress: Equatable {
 
 /// CAMetalLayer 子类：忽略 MoltenVK 偶尔写入的 1x1 无效尺寸，避免闪烁。
 final class MetalLayer: CAMetalLayer {
+#if !targetEnvironment(simulator)
+    // MoltenVK asks for drawables off the main thread. Keep the one-shot observer
+    // synchronized and scoped to this layer's current standby load.
+    private let presentationObserver = OSAllocatedUnfairLock(
+        initialState: Optional<(id: UUID, callback: @Sendable () -> Void)>.none
+    )
+
+    func observePresentation(_ callback: @escaping @Sendable () -> Void) {
+        presentationObserver.withLock { $0 = (UUID(), callback) }
+    }
+
+    func cancelPresentationObservation() {
+        presentationObserver.withLock { $0 = nil }
+    }
+
+    override func nextDrawable() -> (any CAMetalDrawable)? {
+        guard let drawable = super.nextDrawable() else { return nil }
+        if let id = presentationObserver.withLock({ $0?.id }) {
+            drawable.addPresentedHandler { [presentationObserver] drawable in
+                guard drawable.presentedTime > 0 else { return }
+                let callback = presentationObserver.withLock { state -> (@Sendable () -> Void)? in
+                    guard state?.id == id else { return nil }
+                    defer { state = nil }
+                    return state?.callback
+                }
+                callback?()
+            }
+        }
+        return drawable
+    }
+#endif
+
+
     override var drawableSize: CGSize {
         get { super.drawableSize }
         set {
@@ -195,7 +232,8 @@ struct PlayerView: View {
             startIndex: startIndex,
             startPosition: startPosition,
             store: store,
-            controller: PlayerController()
+            controller: PlayerController(),
+            preparesNextEpisode: true
         ))
     }
 
@@ -232,7 +270,7 @@ private struct PlayerScreen: View {
     var body: some View {
         ZStack {
             if session.plan != nil {
-                PlayerHostView(controller: controller)
+                playbackSurface
                     .ignoresSafeArea()
                     // 遥控器按键的前提：播放画面必须是可聚焦且已获得焦点。
                     // 控件显示时画面让出焦点（焦点在进度条 / 按钮行），隐藏后再拿回。
@@ -240,16 +278,17 @@ private struct PlayerScreen: View {
                     .focused($focus, equals: .surface)
                     .onAppear { focus = .surface }
                     .onMoveCommand { direction in
-                        // 与系统播放器一致：← → 快退 / 快进 10 秒，↑ ↓ 调出控件。
                         switch direction {
                         case .left: seek(by: -10)
                         case .right: seek(by: 10)
-                        default: revealControls()
+                        case .up: session.playEpisode(at: session.currentIndex - 1)
+                        case .down: session.playEpisode(at: session.currentIndex + 1)
+                        @unknown default: break
                         }
                     }
                     // 遥控器点按（Select）切暂停，并显示控件。
                     .onTapGesture { togglePause() }
-                if controller.progress.duration <= 0 && session.error == nil {
+                if !controller.hasReadyStandbyFrame && controller.progress.duration <= 0 && session.error == nil {
                     ProgressView()
                         .allowsHitTesting(false)
                 }
@@ -356,16 +395,12 @@ private struct PlayerScreen: View {
         .onChange(of: danmakuEnabled) { enabled in
             controller.setDanmakuEnabled(session.allowsDanmaku && enabled)
         }
-        .onChange(of: controller.endedToken) { token in
-            guard token > 0 else { return }
-            session.handleEnded()
-        }
-        .onChange(of: controller.failedToken) { token in
-            guard token > 0 else { return }
-            Task { await session.handleFailed() }
-        }
         .onChange(of: controller.progress) { value in
+            guard controller === session.controller else { return }
             session.handleProgress(position: value.position, duration: value.duration)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            session.cancelNextEpisodePreparation()
         }
         .onDisappear {
             session.stop()
@@ -373,6 +408,16 @@ private struct PlayerScreen: View {
     }
 
     // MARK: - 播放控件
+
+    private var playbackSurface: some View {
+        ZStack {
+            ForEach(session.surfaceControllers, id: \.self) { player in
+                PlayerHostView(controller: player)
+                    .zIndex(player === controller ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
 
     private var episodeSubtitle: String {
         guard episodes.indices.contains(session.currentIndex) else { return "" }
